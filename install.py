@@ -194,7 +194,14 @@ def add_russian(ini: Path, table: "dict[str, dict[str, str]]") -> str:
 # appmanifest приложения 274290, если он есть.
 
 STEAM_APPID = "274290"
-GAME_DIRNAME = "Gods Will Be Watching"
+# Папку игры узнаём по её файлам, а не по имени: data.win (байткод движка)
+# и gwbw_content.ini (текст игры — такого файла нет ни у одной другой игры).
+# Подлинность самого data.win (сумма SHA-256) проверяет уже install().
+GAME_FILES = ("data.win", "gwbw_content.ini")
+
+
+def is_game_dir(d: Path) -> bool:
+    return all((d / f).is_file() for f in GAME_FILES)
 
 
 def steam_roots() -> "list[Path]":
@@ -261,41 +268,49 @@ def steam_libraries(roots: "list[Path]") -> "list[Path]":
 
 
 def find_game(here: Path = HERE) -> "Path | None":
-    # архив распаковали прямо в папку игры или в папку рядом с data.win
+    # архив распаковали прямо в папку игры или в папку рядом с ней
     for cand in (here, here.parent):
-        if (cand / "data.win").is_file():
+        if is_game_dir(cand):
             return cand
-    for lib in steam_libraries(steam_roots()):
+    libs = steam_libraries(steam_roots())
+    # где игру поставил сам Steam: манифест приложения 274290 в каждой библиотеке
+    for lib in libs:
         apps = lib / "steamapps"
-        name = GAME_DIRNAME
         try:
             m = re.search(r'"installdir"\s+"([^"]+)"',
                           (apps / ("appmanifest_" + STEAM_APPID + ".acf")).read_text(
                               encoding="utf-8", errors="replace"))
-            if m:
-                name = m.group(1)
         except OSError:
-            pass
-        game = apps / "common" / name
-        if (game / "data.win").is_file():
-            return game
+            continue
+        if m and is_game_dir(apps / "common" / m.group(1)):
+            return apps / "common" / m.group(1)
+    # манифеста нет или он устарел (папку переносили руками) — перебираем
+    # папки игр в библиотеках и узнаём нашу по файлам, имя папки не важно
+    for lib in libs:
+        try:
+            dirs = sorted(d for d in (lib / "steamapps" / "common").iterdir() if d.is_dir())
+        except OSError:
+            continue
+        for d in dirs:
+            if is_game_dir(d):
+                return d
     return None
 
 
 def ask_game() -> Path:
     print("Не нашёл игру сам. Перетащите в это окно папку с игрой (ту, где\n"
-          "лежит data.win) или сам файл data.win и нажмите Enter.")
+          "лежат data.win и gwbw_content.ini) или сам файл data.win и нажмите Enter.")
     for _ in range(3):
         try:
             answer = input("> ").strip().strip('"').strip()
         except EOFError:
             break
         p = Path(answer)
-        if p.name.lower() == "data.win" and p.is_file():
+        if p.name.lower() == "data.win" and p.is_file() and is_game_dir(p.parent):
             return p.parent
-        if answer and (p / "data.win").is_file():
+        if answer and is_game_dir(p):
             return p
-        print("Там нет data.win — попробуйте ещё раз.")
+        print("Там нет data.win и gwbw_content.ini — это не папка игры, попробуйте ещё раз.")
     die("папка с игрой не указана")
 
 
