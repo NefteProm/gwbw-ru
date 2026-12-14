@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Установщик русификатора Gods Will Be Watching (Deconstructeam, 2014).
 
+    python3 install.py                      — сам найдёт игру в Steam
     python3 install.py "<папка с игрой>"
-    python3 install.py --uninstall "<папка с игрой>"
+    python3 install.py --uninstall ["<папка с игрой>"]
+
+Проще всего — двойной щелчок по INSTALL.bat: он найдёт или временно скачает
+Python и запустит этот файл.
 
 Что делает:
 
@@ -35,6 +39,8 @@ from __future__ import annotations
 import bz2
 import hashlib
 import json
+import os
+import re
 import shutil
 import struct
 import sys
@@ -182,6 +188,117 @@ def add_russian(ini: Path, table: "dict[str, dict[str, str]]") -> str:
     return "секций 9, ключей " + str(total)
 
 
+# --- где игра --------------------------------------------------------------
+# Steam хранит свою папку в реестре, а дополнительные библиотеки (другие
+# диски) — в steamapps/libraryfolders.vdf. Имя папки игры берётся из
+# appmanifest приложения 274290, если он есть.
+
+STEAM_APPID = "274290"
+GAME_DIRNAME = "Gods Will Be Watching"
+
+
+def steam_roots() -> "list[Path]":
+    roots: "list[Path]" = []
+    try:
+        import winreg
+    except ImportError:
+        winreg = None
+    if winreg is not None:
+        for hive, key, name in (
+                (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath")):
+            try:
+                with winreg.OpenKey(hive, key) as k:
+                    roots.append(Path(winreg.QueryValueEx(k, name)[0]))
+            except OSError:
+                pass
+    for env in ("ProgramFiles(x86)", "ProgramFiles"):
+        if os.environ.get(env):
+            roots.append(Path(os.environ[env]) / "Steam")
+    home = Path.home()
+    roots += [home / ".steam" / "steam", home / ".local" / "share" / "Steam",
+              home / ".var" / "app" / "com.valvesoftware.Steam" / ".local" / "share" / "Steam"]
+    return roots
+
+
+def library_paths(vdf_text: str) -> "list[str]":
+    """Пути библиотек из libraryfolders.vdf — нового формата ("path" "…") и
+    старого ("1" "…"). Разбор по лексемам: ключ, за ним значение или блок —
+    иначе служебные пары вроде "TimeNextStatsReport" "1" сбивают счёт."""
+    tokens = re.findall(r'"((?:[^"\\]|\\.)*)"|([{}])', vdf_text)
+    out: "list[str]" = []
+    i = 0
+    while i < len(tokens):
+        key, brace = tokens[i]
+        if brace or i + 1 >= len(tokens) or tokens[i + 1][1]:
+            i += 1
+            continue
+        value = re.sub(r"\\(.)", r"\1", tokens[i + 1][0])
+        if key == "path" or (key.isdigit() and re.search(r"[:/\\]", value)):
+            out.append(value)
+        i += 2
+    return out
+
+
+def steam_libraries(roots: "list[Path]") -> "list[Path]":
+    libs: "list[Path]" = []
+    for root in roots:
+        libs.append(root)
+        try:
+            text = (root / "steamapps" / "libraryfolders.vdf").read_text(
+                encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        libs += [Path(p) for p in library_paths(text)]
+    seen, out = set(), []
+    for lib in libs:
+        key = str(lib).lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(lib)
+    return out
+
+
+def find_game(here: Path = HERE) -> "Path | None":
+    # архив распаковали прямо в папку игры или в папку рядом с data.win
+    for cand in (here, here.parent):
+        if (cand / "data.win").is_file():
+            return cand
+    for lib in steam_libraries(steam_roots()):
+        apps = lib / "steamapps"
+        name = GAME_DIRNAME
+        try:
+            m = re.search(r'"installdir"\s+"([^"]+)"',
+                          (apps / ("appmanifest_" + STEAM_APPID + ".acf")).read_text(
+                              encoding="utf-8", errors="replace"))
+            if m:
+                name = m.group(1)
+        except OSError:
+            pass
+        game = apps / "common" / name
+        if (game / "data.win").is_file():
+            return game
+    return None
+
+
+def ask_game() -> Path:
+    print("Не нашёл игру сам. Перетащите в это окно папку с игрой (ту, где\n"
+          "лежит data.win) или сам файл data.win и нажмите Enter.")
+    for _ in range(3):
+        try:
+            answer = input("> ").strip().strip('"').strip()
+        except EOFError:
+            break
+        p = Path(answer)
+        if p.name.lower() == "data.win" and p.is_file():
+            return p.parent
+        if answer and (p / "data.win").is_file():
+            return p
+        print("Там нет data.win — попробуйте ещё раз.")
+    die("папка с игрой не указана")
+
+
 # --- установка / откат ---------------------------------------------------
 
 def uninstall(game: Path) -> int:
@@ -255,12 +372,20 @@ def install(game: Path) -> int:
 
 def main(argv: "list[str]") -> int:
     args = [a for a in argv[1:] if a != "--uninstall"]
-    if len(args) != 1:
+    if len(args) > 1:
         print(__doc__)
         return 2
-    game = Path(args[0])
-    if not game.is_dir():
-        die("папка не найдена: " + str(game))
+    if args:
+        game = Path(args[0])
+        if not game.is_dir():
+            die("папка не найдена: " + str(game))
+    else:
+        found = find_game()
+        if found is not None:
+            print("игра найдена: " + str(found))
+            game = found
+        else:
+            game = ask_game()
     if "--uninstall" in argv[1:]:
         return uninstall(game)
     return install(game)
